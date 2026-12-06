@@ -1,4 +1,4 @@
-# TtmlCaption.cpp のテストをビルドして実行する。Visual Studio の C++ ツールが必要
+﻿# TtmlCaption.cpp のテストをビルドして実行する。Visual Studio の C++ ツールが必要
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $output = Join-Path $repo 'test\build'

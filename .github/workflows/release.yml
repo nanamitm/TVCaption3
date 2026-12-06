@@ -49,11 +49,16 @@ jobs:
 
     - name: Get version
       id: version
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        INPUT_VERSION: ${{ github.event.inputs.version }}
+        REF_TYPE: ${{ github.ref_type }}
+        REF_NAME: ${{ github.ref_name }}
       run: |
-        if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-          $v = "${{ github.event.inputs.version }}"
-        } elseif ("${{ github.ref_type }}" -eq "tag") {
-          $v = "${{ github.ref_name }}"
+        if ($env:EVENT_NAME -eq "workflow_dispatch") {
+          $v = $env:INPUT_VERSION
+        } elseif ($env:REF_TYPE -eq "tag") {
+          $v = $env:REF_NAME
         } else {
           $v = (git describe --tags --always).Trim()
         }
