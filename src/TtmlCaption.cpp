@@ -18,6 +18,8 @@ namespace
 const int TABLE_ID_CAPTION = 0xC1;
 const size_t MAX_PENDING_SECTIONS = 16;
 const size_t MAX_DOCUMENTS = 64;
+const size_t MAX_PATH_POINTS = 16384;
+const size_t MAX_DRCS_GLYPHS_PER_COMPONENT = 1024;
 
 uint32_t Crc32Mpeg2(const uint8_t *data, size_t size)
 {
@@ -45,6 +47,13 @@ std::vector<uint32_t> DecodeUtf8(const std::string &text)
             valid = (d & 0xC0) == 0x80;
             cp = (cp << 6) | (d & 0x3F);
         }
+        if (valid) {
+            bool overlong = (length == 2 && cp < 0x80) ||
+                            (length == 3 && cp < 0x800) ||
+                            (length == 4 && cp < 0x10000);
+            bool surrogate = cp >= 0xD800 && cp <= 0xDFFF;
+            valid = !overlong && !surrogate && cp <= 0x10FFFF;
+        }
         if (!valid) {
             out.push_back(0xFFFD);
             ++i;
@@ -58,6 +67,9 @@ std::vector<uint32_t> DecodeUtf8(const std::string &text)
 
 std::string EncodeUtf8(uint32_t cp)
 {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        cp = 0xFFFD;
+    }
     std::string out;
     if (cp < 0x80) {
         out += static_cast<char>(cp);
@@ -161,24 +173,40 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
             ++p;
         }
         auto result = std::from_chars(p, end, value);
-        if (result.ec != std::errc()) {
+        if (result.ec != std::errc() || !std::isfinite(value)) {
             return false;
         }
         p = result.ptr;
         return true;
     };
     contours.clear();
+    size_t totalPoints = 0;
     Point current = {0, 0};
     Point start = {0, 0};
     Point lastControl = {0, 0};
     char lastCommand = 0;
     char command = 0;
-    auto lineTo = [&](Point point) {
-        if (contours.empty()) {
-            contours.push_back({current});
+    auto pushPoint = [&](Point point) {
+        if (totalPoints >= MAX_PATH_POINTS) {
+            return false;
         }
         contours.back().push_back(point);
+        ++totalPoints;
+        return true;
+    };
+    auto lineTo = [&](Point point) {
+        if (contours.empty()) {
+            if (totalPoints >= MAX_PATH_POINTS) {
+                return false;
+            }
+            contours.push_back({current});
+            ++totalPoints;
+        }
+        if (!pushPoint(point)) {
+            return false;
+        }
         current = point;
+        return true;
     };
     auto cubicTo = [&](Point c1, Point c2, Point point) {
         const int steps = 16;
@@ -186,9 +214,12 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
         for (int i = 1; i <= steps; ++i) {
             double t = static_cast<double>(i) / steps;
             double u = 1 - t;
-            lineTo({u * u * u * from.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * point.x,
-                    u * u * u * from.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * point.y});
+            if (!lineTo({u * u * u * from.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * point.x,
+                         u * u * u * from.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * point.y})) {
+                return false;
+            }
         }
+        return true;
     };
     for (;;) {
         skipSeparators();
@@ -209,8 +240,12 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
             if (!readNumber(point.x) || !readNumber(point.y)) {
                 return false;
             }
+            if (totalPoints >= MAX_PATH_POINTS) {
+                return false;
+            }
             point = {base.x + point.x, base.y + point.y};
             contours.push_back({point});
+            ++totalPoints;
             current = start = point;
             // 続く座標は直線
             command = relative ? 'l' : 'L';
@@ -219,26 +254,23 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
         }
         case 'L': {
             Point point;
-            if (!readNumber(point.x) || !readNumber(point.y)) {
+            if (!readNumber(point.x) || !readNumber(point.y) || !lineTo({base.x + point.x, base.y + point.y})) {
                 return false;
             }
-            lineTo({base.x + point.x, base.y + point.y});
             break;
         }
         case 'H': {
             double x;
-            if (!readNumber(x)) {
+            if (!readNumber(x) || !lineTo({base.x + x, current.y})) {
                 return false;
             }
-            lineTo({base.x + x, current.y});
             break;
         }
         case 'V': {
             double y;
-            if (!readNumber(y)) {
+            if (!readNumber(y) || !lineTo({current.x, base.y + y})) {
                 return false;
             }
-            lineTo({current.x, base.y + y});
             break;
         }
         case 'C': {
@@ -248,7 +280,9 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
                 return false;
             }
             c2 = {base.x + c2.x, base.y + c2.y};
-            cubicTo({base.x + c1.x, base.y + c1.y}, c2, {base.x + point.x, base.y + point.y});
+            if (!cubicTo({base.x + c1.x, base.y + c1.y}, c2, {base.x + point.x, base.y + point.y})) {
+                return false;
+            }
             lastControl = c2;
             lastCommand = 'C';
             continue;
@@ -260,7 +294,9 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
             }
             Point c1 = lastCommand == 'C' ? Point{2 * current.x - lastControl.x, 2 * current.y - lastControl.y} : current;
             c2 = {base.x + c2.x, base.y + c2.y};
-            cubicTo(c1, c2, {base.x + point.x, base.y + point.y});
+            if (!cubicTo(c1, c2, {base.x + point.x, base.y + point.y})) {
+                return false;
+            }
             lastControl = c2;
             lastCommand = 'C';
             continue;
@@ -273,8 +309,10 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
             c = {base.x + c.x, base.y + c.y};
             point = {base.x + point.x, base.y + point.y};
             Point from = current;
-            cubicTo({from.x + 2.0 / 3 * (c.x - from.x), from.y + 2.0 / 3 * (c.y - from.y)},
-                    {point.x + 2.0 / 3 * (c.x - point.x), point.y + 2.0 / 3 * (c.y - point.y)}, point);
+            if (!cubicTo({from.x + 2.0 / 3 * (c.x - from.x), from.y + 2.0 / 3 * (c.y - from.y)},
+                         {point.x + 2.0 / 3 * (c.x - point.x), point.y + 2.0 / 3 * (c.y - point.y)}, point)) {
+                return false;
+            }
             lastControl = c;
             lastCommand = 'Q';
             continue;
@@ -287,15 +325,17 @@ bool FlattenPath(const std::string &d, std::vector<std::vector<Point>> &contours
             Point c = lastCommand == 'Q' ? Point{2 * current.x - lastControl.x, 2 * current.y - lastControl.y} : current;
             point = {base.x + point.x, base.y + point.y};
             Point from = current;
-            cubicTo({from.x + 2.0 / 3 * (c.x - from.x), from.y + 2.0 / 3 * (c.y - from.y)},
-                    {point.x + 2.0 / 3 * (c.x - point.x), point.y + 2.0 / 3 * (c.y - point.y)}, point);
+            if (!cubicTo({from.x + 2.0 / 3 * (c.x - from.x), from.y + 2.0 / 3 * (c.y - from.y)},
+                         {point.x + 2.0 / 3 * (c.x - point.x), point.y + 2.0 / 3 * (c.y - point.y)}, point)) {
+                return false;
+            }
             lastControl = c;
             lastCommand = 'Q';
             continue;
         }
         case 'Z':
-            if (!contours.empty()) {
-                contours.back().push_back(start);
+            if (!contours.empty() && !pushPoint(start)) {
+                return false;
             }
             current = start;
             lastCommand = 'Z';
@@ -451,7 +491,9 @@ std::pair<double, double> FontSizeOf(const arib::ttml::StyleProperties &style)
 {
     double w = style.font_size ? style.font_size->x : DEFAULT_FONT_SIZE;
     double h = style.font_size ? style.font_size->y : DEFAULT_FONT_SIZE;
-    return { w > 0 ? w : h, h > 0 ? h : DEFAULT_FONT_SIZE };
+    double safeH = (std::isfinite(h) && h > 0) ? h : DEFAULT_FONT_SIZE;
+    double safeW = (std::isfinite(w) && w > 0) ? w : safeH;
+    return { safeW, safeH };
 }
 
 std::optional<double> LineHeightOf(const arib::ttml::StyleProperties &style)
@@ -649,11 +691,14 @@ void SectionReceiver::OnSection(const uint8_t *section, size_t size)
         return;
     }
     auto it = m_pending.find(sequence);
-    if (it == m_pending.end() || it->second.lastSectionNumber != last) {
+    if (it == m_pending.end()) {
         if (m_pending.size() >= MAX_PENDING_SECTIONS) {
             m_pending.erase(m_pending.begin());
         }
-        it = m_pending.insert_or_assign(sequence, PendingSections{last, {}}).first;
+        it = m_pending.emplace(sequence, PendingSections{last, {}}).first;
+    }
+    else if (it->second.lastSectionNumber != last) {
+        it->second = PendingSections{last, {}};
     }
     it->second.parts[number].assign(section + 8, section + size - 4);
     if (it->second.parts.size() != static_cast<size_t>(last) + 1) {
@@ -674,7 +719,10 @@ void SectionReceiver::OnCaption(const std::vector<uint8_t> &body)
     if (body.size() < 15) {
         return;
     }
-    uint32_t dataSize = (body[10] << 24) | (body[11] << 16) | (body[12] << 8) | body[13];
+    uint32_t dataSize = (static_cast<uint32_t>(body[10]) << 24) |
+                        (static_cast<uint32_t>(body[11]) << 16) |
+                        (static_cast<uint32_t>(body[12]) << 8) |
+                        static_cast<uint32_t>(body[13]);
     size_t extensionSize = body[14];
     size_t headerSize = 15 + extensionSize;
     if (body.size() < headerSize || dataSize != body.size() - headerSize) {
@@ -708,7 +756,8 @@ std::vector<Document> SectionReceiver::TakeDocuments()
 bool RasterizeGlyph(const std::string &path, double unitsPerEm, double ascent, int size, aribcaption::DRCS &drcs)
 {
     std::vector<std::vector<Point>> contours;
-    if (size <= 0 || unitsPerEm <= 0 || !FlattenPath(path, contours)) {
+    if (size <= 0 || size > 1024 || !std::isfinite(unitsPerEm) || unitsPerEm <= 0 ||
+        !std::isfinite(ascent) || !FlattenPath(path, contours)) {
         return false;
     }
     struct Edge
@@ -789,6 +838,9 @@ bool RasterizeGlyph(const std::string &path, double unitsPerEm, double ascent, i
 
 bool Converter::AddFont(int componentTag, const std::string &svg, FontStats *stats)
 {
+    if (stats) {
+        *stats = {};
+    }
     if (componentTag < 0x30 || componentTag > 0x3F) {
         return false;
     }
@@ -802,16 +854,19 @@ bool Converter::AddFont(int componentTag, const std::string &svg, FontStats *sta
     for (pugi::xpath_node node : doc.select_nodes("//*[local-name()='font']")) {
         fonts.push_back(node.node());
     }
-    if (fonts.empty()) {
+    if (fonts.empty() && doc.document_element()) {
         fonts.push_back(doc.document_element());
     }
     for (const auto &font : fonts) {
         pugi::xml_node face = font.select_node(".//*[local-name()='font-face']").node();
         double unitsPerEm = face.attribute("units-per-em").as_double(1000);
-        if (unitsPerEm <= 0) {
+        if (!std::isfinite(unitsPerEm) || unitsPerEm <= 0) {
             unitsPerEm = 1000;
         }
         double ascent = face.attribute("ascent").as_double(unitsPerEm * 0.88);
+        if (!std::isfinite(ascent)) {
+            ascent = unitsPerEm * 0.88;
+        }
         // 放送のリソースはコードポイントをfont-faceのunicode-rangeにしか書かないことがある
         uint32_t faceCodepoint = ParseCodepointAttribute(face.attribute("unicode-range").value());
         for (pugi::xpath_node node : font.select_nodes(".//*[local-name()='glyph']")) {
@@ -840,7 +895,11 @@ bool Converter::AddFont(int componentTag, const std::string &svg, FontStats *sta
                 continue;
             }
             auto &glyphs = m_drcs[componentTag];
-            added = added || glyphs.find(cp) == glyphs.end();
+            bool isNew = glyphs.find(cp) == glyphs.end();
+            if (isNew && glyphs.size() >= MAX_DRCS_GLYPHS_PER_COMPONENT) {
+                glyphs.erase(glyphs.begin());
+            }
+            added = added || isNew;
             glyphs[cp] = std::move(drcs);
         }
     }
@@ -914,10 +973,10 @@ bool Converter::Convert(const Document &document, bool superimpose, std::vector<
         for (const auto &paragraph : division->paragraphs) {
             for (const auto &span : paragraph.spans) {
                 if (span.timing.begin) {
-                    times.insert(span.timing.begin->count());
+                    times.insert(std::max<int64_t>(0, span.timing.begin->count()));
                 }
                 if (span.timing.end) {
-                    times.insert(span.timing.end->count());
+                    times.insert(std::max<int64_t>(0, span.timing.end->count()));
                 }
                 largestFont = std::max(largestFont, FontSizeOf(span.style).second);
             }
@@ -980,7 +1039,7 @@ bool IsB24CaptionStatement(const uint8_t *payload, size_t size)
 {
     // data_identifier、private_stream_id、PES_data_packet_header_lengthの後にデータグループ。
     // 字幕管理データ(data_group_idが0x00/0x20)は字幕が無くても送られてくる
-    if (size < 3) {
+    if (size < 3 || (payload[0] != 0x80 && payload[0] != 0x81) || payload[1] != 0xFF) {
         return false;
     }
     size_t index = 3 + (payload[2] & 0x0F);

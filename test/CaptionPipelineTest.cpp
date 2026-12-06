@@ -462,6 +462,90 @@ struct CaptionPipelineTest
               "TTML presentation queue is bounded to prevent unbounded growth");
     }
 
+    static void AppendCrc32(std::vector<BYTE> &section)
+    {
+        uint32_t crc = 0xFFFFFFFF;
+        for (BYTE b : section) {
+            crc ^= static_cast<uint32_t>(b) << 24;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc & 0x80000000) ? (crc << 1) ^ 0x04C11DB7 : (crc << 1);
+            }
+        }
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            section.push_back(static_cast<BYTE>(crc >> shift));
+        }
+    }
+
+    static void TestPsiCrcAndPmtDescriptors()
+    {
+        // 正常なPMT (0x52 length=0 の破損記述子の直後に有効な 0x52 length=1 tag=0x30)
+        std::vector<BYTE> section = {
+            0x02, 0xB0, 0x00, // table_id=2, section_syntax_indicator=1, length(後で設定)
+            0x00, 0x01,       // program_number=1
+            0xC1,             // version=0, current_next=1
+            0x00, 0x00,       // section_number=0, last=0
+            0xE1, 0xFF,       // PCR_PID = 0x1FF
+            0xF0, 0x00,       // program_info_length = 0
+            // ES: PES_PRIVATE_DATA (0x06), PID=0x0130, es_info_length=5
+            0x06, 0xE1, 0x30, 0xF0, 0x05,
+            0x52, 0x00,       // 破損した stream_identifier_descriptor (length=0)
+            0x52, 0x01, 0x30  // 正常な stream_identifier_descriptor (tag=0x30)
+        };
+        size_t len = section.size() - 3 + 4;
+        section[1] |= static_cast<BYTE>((len >> 8) & 0x0F);
+        section[2] = static_cast<BYTE>(len & 0xFF);
+        AppendCrc32(section);
+
+        std::vector<BYTE> payload;
+        payload.push_back(0); // pointer_field
+        payload.insert(payload.end(), section.begin(), section.end());
+
+        PMT pmt = {};
+        extract_pmt(&pmt, payload.data(), static_cast<int>(payload.size()), 1, 0);
+        Check(pmt.pid_count == 1 && pmt.pid[0] == 0x130 && pmt.component_tag[0] == 0x30,
+              "valid PMT with zero-length 0x52 descriptor skips it and reads the next valid tag");
+
+        // CRCが壊れたPMTは拒否される
+        std::vector<BYTE> badPayload = payload;
+        badPayload.back() ^= 0x01;
+        PMT badPmt = {};
+        extract_pmt(&badPmt, badPayload.data(), static_cast<int>(badPayload.size()), 1, 0);
+        Check(badPmt.pid_count == 0 && badPmt.version_number == 0,
+              "PMT with corrupted CRC32 is rejected");
+    }
+
+    static void TestPcrAdaptationAndClockWithoutPcr()
+    {
+        CTVCaption2 plugin;
+        plugin.m_pcrPid = 0x1FF;
+
+        // PCR未確定の状態で映像スタートコードを流しても安全
+        std::vector<BYTE> stream(64, 0xAA);
+        stream[0] = 0; stream[1] = 0; stream[2] = 1; stream[3] = 0x09;
+        plugin.m_viewerClockEstimator.SetVideoStream(false, stream.data(), stream.size());
+        Check(plugin.m_viewerClockEstimator.GetStreamPcr() == -1,
+              "video stream before PCR keeps StreamPcr unset");
+
+        // adaptation_field_length=6 (仕様上PCRに1バイト不足) は無視される
+        std::vector<BYTE> shortPcr(188, 0xFF);
+        shortPcr[0] = 0x47;
+        shortPcr[1] = 0x01;
+        shortPcr[2] = 0xFF;
+        shortPcr[3] = 0x20; // adaptation only
+        shortPcr[4] = 6;    // < 7
+        shortPcr[5] = 0x10; // PCR_flag
+        shortPcr[6] = 0x01;
+        plugin.ProcessPacket(shortPcr.data());
+        Check(plugin.m_viewerClockEstimator.GetStreamPcr() == -1,
+              "PCR packet with adaptation_field_length < 7 is ignored");
+
+        // adaptation_field_length=7 は正常にPCRを取り込む
+        shortPcr[4] = 7;
+        plugin.ProcessPacket(shortPcr.data());
+        Check(plugin.m_viewerClockEstimator.GetStreamPcr() >= 0,
+              "PCR packet with adaptation_field_length >= 7 updates StreamPcr");
+    }
+
     static void Run()
     {
         TestShortVideoPes();
@@ -471,6 +555,8 @@ struct CaptionPipelineTest
         TestUndrawableGlyphWarning();
         TestWaitForPcrBeforeDroppingB24Pes();
         TestTtmlWrapAroundReactivateAndQueueBound();
+        TestPsiCrcAndPmtDescriptors();
+        TestPcrAdaptationAndClockWithoutPcr();
     }
 };
 
