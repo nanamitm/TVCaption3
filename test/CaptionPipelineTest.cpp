@@ -360,6 +360,108 @@ struct CaptionPipelineTest
         Check(g_warnings == base + 2, "a seek that keeps fonts does not repeat the warning");
     }
 
+    static std::vector<BYTE> TimedB24CaptionPes(LONGLONG pts)
+    {
+        std::vector<BYTE> pes(20, 0);
+        pes[2] = 1;
+        pes[3] = 0xBD; // private_stream_1 (字幕)
+        pes[5] = static_cast<BYTE>(pes.size() - 6);
+        pes[6] = 0x80;
+        pes[7] = 0x80; // pts_dts_flags = 2
+        pes[8] = 5;    // pes_header_data_length
+        pes[9] = static_cast<BYTE>(0x21 | (((pts >> 30) & 0x07) << 1));
+        pes[10] = static_cast<BYTE>((pts >> 22) & 0xFF);
+        pes[11] = static_cast<BYTE>(0x01 | (((pts >> 15) & 0x7F) << 1));
+        pes[12] = static_cast<BYTE>((pts >> 7) & 0xFF);
+        pes[13] = static_cast<BYTE>(0x01 | ((pts & 0x7F) << 1));
+        return pes;
+    }
+
+    static void TestWaitForPcrBeforeDroppingB24Pes()
+    {
+        CTVCaption2 plugin;
+        static TVTest::PluginParam param = {HostCallback, nullptr, nullptr, nullptr};
+        plugin.SetPluginParam(&param);
+        // PCR未確定(GetViewerPcr() == -1)の状態で字幕PESを処理しても破棄されない
+        auto pes = TimedB24CaptionPes(1800000);
+        plugin.m_caption1PesQueue.push_back(pes);
+        plugin.ProcessCaption(plugin.m_caption1PesQueue);
+        Check(plugin.m_caption1PesQueue.size() == 1 && plugin.m_caption1PesQueue.front() == pes,
+              "timed B24 PES waits while PCR is unavailable instead of being dropped");
+
+        // キュー上限を超えたら古いPESから捨てられる
+        plugin.m_caption1Pid = 0x100;
+        plugin.m_caption1PesQueue.clear();
+        for (int i = 0; i < 80; ++i) {
+            auto p = TimedB24CaptionPes(1800000 + i * 900);
+            std::vector<BYTE> ts(188, 0xFF);
+            ts[0] = 0x47;
+            ts[1] = 0x41; // unit_start + pid 0x100
+            ts[2] = 0x00;
+            ts[3] = static_cast<BYTE>(0x10 | (i & 15));
+            std::copy(p.begin(), p.end(), ts.begin() + 4);
+            plugin.ProcessPacket(ts.data());
+        }
+        Check(plugin.m_caption1PesQueue.size() == 64,
+              "B24 PES queue is bounded when packets accumulate without PCR");
+    }
+
+    static void TestTtmlWrapAroundReactivateAndQueueBound()
+    {
+        const auto index = CTVCaption2::STREAM_CAPTION;
+        const LONGLONG mask = 0x1ffffffff;
+        const LONGLONG nearWrap = 0x1ffff0000;
+
+        // 33bit PCRラップを跨ぐフォールバックと再アクティベート
+        CTVCaption2 plugin;
+        Prepare(plugin);
+        plugin.m_viewerClockEstimator.SetStreamPcr(nearWrap);
+        auto doc = Document("WRAP");
+        doc.pts = (nearWrap + 2000 * PCR_PER_MSEC) & mask;
+        plugin.m_ttmlDocumentQueue.push_back(doc);
+        plugin.ProcessTtmlCaption();
+        Check(plugin.m_ttmlComponentTag[index] == 0x30 && plugin.m_ttmlQueue[index].size() == 1,
+              "TTML schedules cleanly across 33-bit PTS wrap-around");
+
+        auto statement = B24Statement();
+        plugin.m_viewerClockEstimator.SetStreamPcr((nearWrap + 4000 * PCR_PER_MSEC) & mask);
+        plugin.NoteB24Pes(index, statement);
+        Check(plugin.m_b24OnlySincePcr[index] == ((nearWrap + 4000 * PCR_PER_MSEC) & mask),
+              "B24 fallback timer starts after 33-bit PCR wrap");
+        plugin.m_viewerClockEstimator.SetStreamPcr((nearWrap + 7500 * PCR_PER_MSEC) & mask);
+        plugin.ProcessTtmlCaption();
+        Check(plugin.m_ttmlComponentTag[index] == -1,
+              "TTML falls back to B24 across 33-bit PCR wrap");
+
+        // DeactivateTtml後に再び有効なTTMLが届けば再アクティベートする
+        auto doc2 = Document("AGAIN");
+        doc2.pts = (nearWrap + 9000 * PCR_PER_MSEC) & mask;
+        plugin.m_ttmlDocumentQueue.push_back(doc2);
+        plugin.ProcessTtmlCaption();
+        Check(plugin.m_ttmlComponentTag[index] == 0x30 && plugin.m_ttmlQueue[index].size() == 1,
+              "TTML reactivates after falling back to B24");
+
+        // セグメント数が極端に多いTTMLでも予約キューは上限で抑えられる
+        CTVCaption2 bounded;
+        Prepare(bounded);
+        std::string body;
+        for (int i = 0; i < 150; ++i) {
+            int sec = i / 2;
+            char begin[32];
+            std::snprintf(begin, sizeof(begin), "00:%02d:%02d.%s", sec / 60, sec % 60, (i % 2) ? "500" : "000");
+            body += "<p region=\"r\" begin=\"" + std::string(begin) + "\" end=\"00:02:00.000\"><span>S</span></p>";
+        }
+        TtmlCaption::Document many;
+        many.componentTag = 0x30;
+        many.tmd = 2;
+        many.pts = 1800000;
+        many.data = R"(<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"><head><layout><region xml:id="r" tts:origin="0px 0px" tts:extent="1000px 200px"/></layout></head><body><div>)" + body + "</div></body></tt>";
+        bounded.m_ttmlDocumentQueue.push_back(many);
+        bounded.ProcessTtmlCaption();
+        Check(bounded.m_ttmlQueue[index].size() == 128,
+              "TTML presentation queue is bounded to prevent unbounded growth");
+    }
+
     static void Run()
     {
         TestShortVideoPes();
@@ -367,6 +469,8 @@ struct CaptionPipelineTest
         TestLateFonts();
         TestFallbackAcceptance();
         TestUndrawableGlyphWarning();
+        TestWaitForPcrBeforeDroppingB24Pes();
+        TestTtmlWrapAroundReactivateAndQueueBound();
     }
 };
 
