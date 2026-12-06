@@ -706,14 +706,17 @@ void CTVCaption2::OnCapture(bool fSaveToFile)
     if (!pPackDib) return;
 
     BITMAPINFOHEADER *pBih = static_cast<BITMAPINFOHEADER*>(pPackDib);
-    if (pBih->biWidth > 0 && pBih->biHeight > 0 && (pBih->biBitCount == 24 || pBih->biBitCount == 32)) {
+    if (pBih->biSize >= sizeof(BITMAPINFOHEADER) && pBih->biCompression == BI_RGB &&
+        pBih->biWidth > 0 && pBih->biHeight > 0 && (pBih->biBitCount == 24 || pBih->biBitCount == 32)) {
         // 常に24bitビットマップにする
         BITMAPINFOHEADER bih = *pBih;
+        bih.biSize = sizeof(BITMAPINFOHEADER);
         bih.biBitCount = 24;
+        bih.biSizeImage = 0;
         void *pBits;
         HBITMAP hbm = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&bih), DIB_RGB_COLORS, &pBits, nullptr, 0);
         if (hbm) {
-            BYTE *pBitmap = static_cast<BYTE*>(pPackDib) + sizeof(BITMAPINFOHEADER);
+            BYTE *pBitmap = static_cast<BYTE*>(pPackDib) + pBih->biSize;
             if (pBih->biBitCount == 24) {
                 SetDIBits(nullptr, hbm, 0, pBih->biHeight, pBitmap, reinterpret_cast<BITMAPINFO*>(pBih), DIB_RGB_COLORS);
             }
@@ -733,9 +736,11 @@ void CTVCaption2::OnCapture(bool fSaveToFile)
                 BITMAPINFOHEADER bihRes = bih;
                 bihRes.biWidth = rcVideo.right - rcVideo.left;
                 bihRes.biHeight = rcVideo.bottom - rcVideo.top;
+                bihRes.biSizeImage = 0;
                 // キャプチャ画像が表示中の動画サイズと異なるときは動画サイズのビットマップに変換する
-                if (bih.biWidth < bihRes.biWidth - 3 || bihRes.biWidth + 3 < bih.biWidth ||
-                    bih.biHeight < bihRes.biHeight - 3 || bihRes.biHeight + 3 < bih.biHeight)
+                if (bihRes.biWidth > 0 && bihRes.biHeight > 0 &&
+                    (bih.biWidth < bihRes.biWidth - 3 || bihRes.biWidth + 3 < bih.biWidth ||
+                     bih.biHeight < bihRes.biHeight - 3 || bihRes.biHeight + 3 < bih.biHeight))
                 {
                     void *pBitsRes;
                     HBITMAP hbmRes = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO*>(&bihRes), DIB_RGB_COLORS, &pBitsRes, nullptr, 0);
@@ -784,6 +789,7 @@ void CTVCaption2::OnCapture(bool fSaveToFile)
 
             GdiFlush();
             int sizeImage = (bih.biWidth * 3 + 3) / 4 * 4 * bih.biHeight;
+            bih.biSizeImage = static_cast<DWORD>(sizeImage);
             if (fSaveToFile) {
                 // ファイルに保存
                 if (!m_captureFolder.empty()) {

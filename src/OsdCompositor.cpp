@@ -276,6 +276,10 @@ void COsdCompositor::Uninitialize()
 void COsdCompositor::OnFilterGraphInitialized(IGraphBuilder *pGraphBuilder)
 {
     if (m_hwnd && !m_pfnCoCreateInstance) {
+        if (m_pRenderer) {
+            m_pRenderer->Release();
+            m_pRenderer = nullptr;
+        }
         IEnumFilters *pEnum = nullptr;
         HRESULT hr = pGraphBuilder->EnumFilters(&pEnum);
         if (SUCCEEDED(hr)) {
@@ -327,9 +331,9 @@ bool COsdCompositor::Hook(CoCreateInstanceFunc *pfnNew, CoCreateInstanceFunc *pf
                 DWORD dwOldProtect;
                 if (::VirtualProtect(&pITD->u1.Function, sizeof(DWORD_PTR), PAGE_EXECUTE_READWRITE, &dwOldProtect)) {
                     DWORD_PTR dwpBuf = (DWORD_PTR)pfnNew;
-                    ::WriteProcessMemory(::GetCurrentProcess(), &pITD->u1.Function, &dwpBuf, sizeof(DWORD_PTR), nullptr);
+                    BOOL fWritten = ::WriteProcessMemory(::GetCurrentProcess(), &pITD->u1.Function, &dwpBuf, sizeof(DWORD_PTR), nullptr);
                     ::VirtualProtect(&pITD->u1.Function, sizeof(DWORD_PTR), dwOldProtect, &dwOldProtect);
-                    return true;
+                    return fWritten != FALSE;
                 }
             }
         }
@@ -376,17 +380,22 @@ LRESULT CALLBACK COsdCompositor::WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LP
                 bm.bmPlanes == 1 &&
                 bm.bmBitsPixel == 32 &&
                 bm.bmWidth > 0 &&
-                bm.bmHeight > 0)
+                bm.bmHeight > 0 &&
+                bm.bmBits != nullptr)
             {
                 // 32bit(アルファ値つき)ビットマップのみ受け入れる
                 TEXTURE tx;
-                tx.pBits = _aligned_malloc(bm.bmWidth * bm.bmHeight * 4, 16);
+                size_t dataSize = static_cast<size_t>(bm.bmWidth) * bm.bmHeight * 4;
+                tx.pBits = _aligned_malloc(dataSize, 16);
                 if (tx.pBits) {
                     // 登録
-                    tx.ID = ++pThis->m_TxCount;
+                    if (++pThis->m_TxCount == 0) {
+                        ++pThis->m_TxCount;
+                    }
+                    tx.ID = pThis->m_TxCount;
                     tx.Left = pTxp->Left;
                     tx.Top = pTxp->Top;
-                    ::memcpy(tx.pBits, bm.bmBits, bm.bmWidth * bm.bmHeight * 4);
+                    ::memcpy(tx.pBits, bm.bmBits, dataSize);
                     tx.Width = bm.bmWidth;
                     tx.Height = bm.bmHeight;
                     pThis->m_TxList[pThis->m_TxListLen++] = tx;
@@ -580,7 +589,7 @@ bool COsdCompositor::SetAlphaBitmap(IBaseFilter *pRenderer, RENDERER_TYPE Render
         IVMRMixerBitmap9 *pVMRMB9;
         HRESULT hr = pRenderer->QueryInterface(IID_IVMRMixerBitmap9, (void**)&pVMRMB9);
         if (SUCCEEDED(hr)) {
-            VMR9AlphaBitmap ab;
+            VMR9AlphaBitmap ab = {};
             ab.dwFlags = pD3DS9 ? VMR9AlphaBitmap_EntireDDS | VMR9AlphaBitmap_FilterMode : VMR9AlphaBitmap_Disable;
             ab.hdc = nullptr;
             ab.pDDS = pD3DS9;
@@ -605,7 +614,7 @@ bool COsdCompositor::SetAlphaBitmap(IBaseFilter *pRenderer, RENDERER_TYPE Render
             hr = pMFGS->GetService(MR_VIDEO_MIXER_SERVICE, IID_IMFVideoMixerBitmap, (void**)&pMFVMB);
             if (SUCCEEDED(hr)) {
                 if (pD3DS9) {
-                    MFVideoAlphaBitmap ab;
+                    MFVideoAlphaBitmap ab = {};
                     ab.GetBitmapFromDC = FALSE;
                     ab.bitmap.pDDS = pD3DS9;
                     ab.params.dwFlags = MFVideoAlphaBitmap_EntireDDS | MFVideoAlphaBitmap_FilterMode;
