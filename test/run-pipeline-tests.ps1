@@ -1,4 +1,4 @@
-# 本体と同じオブジェクトをリンクし、受信・表示切り替え経路の回帰テストを実行する。
+﻿# 本体と同じオブジェクトをリンクし、受信・表示切り替え経路の回帰テストを実行する。
 # ObjectDirに本体のビルドが置いたオブジェクトの場所を渡すと、ビルドし直さない。
 param([string]$PlatformToolset = '', [string]$ObjectDir = '')
 $ErrorActionPreference = 'Stop'
@@ -42,7 +42,7 @@ call "$vcvars" >nul
 if errorlevel 1 exit /b 1
 cd /d "$repo"
 $buildStep
-cl /nologo /c /EHsc /MD /O2 /std:c++20 /utf-8 /DUNICODE /D_UNICODE /Isrc /Isrc\aribcaption\include test\CaptionPipelineTest.cpp /Fo:"$output\CaptionPipelineTest.obj"
+cl /nologo /c /EHsc /MD /O2 /std:c++20 /utf-8 /DNDEBUG /DUNICODE /D_UNICODE /Isrc /Isrc\aribcaption\include test\CaptionPipelineTest.cpp /Fo:"$output\CaptionPipelineTest.obj"
 if errorlevel 1 exit /b 1
 link /nologo /LTCG /SUBSYSTEM:CONSOLE /OUT:"$output\caption_pipeline_test.exe" "$output\CaptionPipelineTest.obj" "$objects\*.obj" /LIBPATH:"src\freetype\release dll\win64" /DELAYLOAD:freetype.dll freetype.lib delayimp.lib d2d1.lib dwrite.lib winmm.lib user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib advapi32.lib
 if errorlevel 1 exit /b 1
