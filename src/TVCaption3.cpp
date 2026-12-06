@@ -133,10 +133,17 @@ bool CTVCaption2::Initialize()
     wc.lpszClassName = TV_CAPTION2_WINDOW_CLASS;
     if (!RegisterClass(&wc)) return false;
 
-    if (!CPseudoOSD::Initialize(g_hinstDLL)) return false;
+    if (!CPseudoOSD::Initialize(g_hinstDLL)) {
+        UnregisterClass(TV_CAPTION2_WINDOW_CLASS, g_hinstDLL);
+        return false;
+    }
 
     TCHAR path[MAX_PATH];
-    if (!GetLongModuleFileName(g_hinstDLL, path, _countof(path))) return false;
+    if (!GetLongModuleFileName(g_hinstDLL, path, _countof(path))) {
+        CPseudoOSD::Uninitialize(g_hinstDLL);
+        UnregisterClass(TV_CAPTION2_WINDOW_CLASS, g_hinstDLL);
+        return false;
+    }
     m_iniPath = path;
     size_t lastSep = m_iniPath.find_last_of(TEXT("/\\."));
     if (lastSep != tstring::npos && m_iniPath[lastSep] == TEXT('.')) {
@@ -201,6 +208,8 @@ bool CTVCaption2::Finalize()
 {
     if (m_pApp->IsPluginEnabled()) EnablePlugin(false);
     m_osdCompositor.Uninitialize();
+    CPseudoOSD::Uninitialize(g_hinstDLL);
+    UnregisterClass(TV_CAPTION2_WINDOW_CLASS, g_hinstDLL);
     return true;
 }
 
@@ -287,7 +296,7 @@ bool CTVCaption2::GetVideoContainerLayout(HWND hwndContainer, RECT *pRect, RECT 
                 aspectX = 4;
                 aspectY = 3;
             }
-            if (vi.Width > 0) {
+            if (vi.Width > 0 && vi.SourceRect.right > vi.SourceRect.left) {
                 cropX = (double)(vi.SourceRect.right - vi.SourceRect.left) / vi.Width;
                 // Y方向ははみ出しやすいので考慮しない
             }
@@ -380,6 +389,15 @@ bool CTVCaption2::EnablePlugin(bool fEnable)
                 return true;
             }
         }
+        for (int index = 0; index < STREAM_MAX; ++index) {
+            m_captionRenderer[index] = nullptr;
+            m_captionDecoder[index] = nullptr;
+            m_captionContext[index] = nullptr;
+        }
+        if (m_hFreetypeDll) {
+            FreeLibrary(m_hFreetypeDll);
+            m_hFreetypeDll = nullptr;
+        }
         return false;
     }
     else {
@@ -435,6 +453,9 @@ void CTVCaption2::LoadSettings()
     m_jpegQuality = GetBufferedProfileInt(vbuf.data(), TEXT("JpegQuality"), 90);
     m_pngCompressionLevel = GetBufferedProfileInt(vbuf.data(), TEXT("PngCompressionLevel"), 6);
     m_settingsIndex = GetBufferedProfileInt(vbuf.data(), TEXT("SettingsIndex"), 0);
+    if (m_settingsIndex < 0) {
+        m_settingsIndex = 0;
+    }
     m_fTtmlCaption = GetBufferedProfileInt(vbuf.data(), TEXT("TtmlCaption"), 1) != 0;
 
     // ここからはセクション固有
@@ -558,13 +579,15 @@ void CTVCaption2::DeleteSettings()
 
 int CTVCaption2::GetSettingsCount() const
 {
-    for (int i = 1; ; ++i) {
+    const int SETTINGS_MAX_COUNT = 100;
+    for (int i = 1; i < SETTINGS_MAX_COUNT; ++i) {
         TCHAR section[32];
         _stprintf_s(section, TEXT("Settings%d"), i);
         if (GetPrivateProfileInt(section, TEXT("Method"), 0, m_iniPath.c_str()) == 0) {
             return i;
         }
     }
+    return SETTINGS_MAX_COUNT;
 }
 
 
@@ -587,7 +610,7 @@ bool CTVCaption2::PlayRomSound(int index) const
         // 定義済みのサウンド
         if (id.size() == 3) {
             LPCTSTR romFound = _tcsstr(ROMSOUND_ROM_ENABLED, id.c_str());
-            if (romFound) {
+            if (romFound && (romFound - ROMSOUND_ROM_ENABLED) % 4 == 0) {
                 // 組み込みサウンド
                 size_t romIndex = (romFound - ROMSOUND_ROM_ENABLED) / 4;
                 // 今のところ2～4は組み込んでいないので1とみなす
@@ -1916,7 +1939,7 @@ bool CTVCaption2::PluginSettings(HWND hwndOwner)
         return false;
     }
     if (m_pApp->QueryMessage(TVTest::MESSAGE_SHOWDIALOG)) {
-        TVTest::ShowDialogInfo info;
+        TVTest::ShowDialogInfo info = {};
         info.Flags = 0;
         info.hinst = g_hinstDLL;
         info.pszTemplate = MAKEINTRESOURCE(IDD_OPTIONS);
@@ -2044,6 +2067,7 @@ INT_PTR CTVCaption2::ProcessSettingsDlg(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
         case IDC_CHECK_TTML_CAPTION:
             // 無効にするとB24の字幕に戻る(ProcessTtmlCaption)
             m_fTtmlCaption = IsDlgButtonChecked(hDlg, IDC_CHECK_TTML_CAPTION) != BST_UNCHECKED;
+            SendNotifyMessage(m_hwndPainting, WM_APP_PROCESS_CAPTION, 0, 0);
             fSave = true;
             break;
         case IDC_EDIT_CAPFOLDER:
@@ -2102,6 +2126,7 @@ INT_PTR CTVCaption2::ProcessSettingsDlg(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
             if (HIWORD(wParam) == CBN_SELCHANGE) {
                 m_paintingMethod = static_cast<int>(SendDlgItemMessage(hDlg, IDC_COMBO_METHOD, CB_GETCURSEL, 0, 0));
                 m_paintingMethod = min(max(m_paintingMethod, 0), 1) + 2;
+                SendMessage(m_hwndPainting, WM_APP_RESET_OSDS, 0, 0);
                 fSave = fReDisp = true;
             }
             break;
@@ -2119,8 +2144,12 @@ INT_PTR CTVCaption2::ProcessSettingsDlg(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
             break;
         case IDC_EDIT_DELAY:
             if (HIWORD(wParam) == EN_CHANGE) {
-                m_delayTime[STREAM_CAPTION] = GetDlgItemInt(hDlg, IDC_EDIT_DELAY, nullptr, TRUE);
-                fSave = true;
+                BOOL translated = FALSE;
+                int delay = static_cast<int>(GetDlgItemInt(hDlg, IDC_EDIT_DELAY, &translated, TRUE));
+                if (translated) {
+                    m_delayTime[STREAM_CAPTION] = delay;
+                    fSave = true;
+                }
             }
             break;
         case IDC_CHECK_NO_BACKGROUND:
@@ -2130,9 +2159,14 @@ INT_PTR CTVCaption2::ProcessSettingsDlg(HWND hDlg, UINT uMsg, WPARAM wParam, LPA
         case IDC_EDIT_STROKE_WIDTH:
         case IDC_EDIT_ORN_STROKE_WIDTH:
             if (HIWORD(wParam) == EN_CHANGE) {
-                m_strokeWidth = GetDlgItemInt(hDlg, IDC_EDIT_STROKE_WIDTH, nullptr, FALSE);
-                m_ornStrokeWidth = GetDlgItemInt(hDlg, IDC_EDIT_ORN_STROKE_WIDTH, nullptr, FALSE);
-                fSave = fReDisp = true;
+                BOOL t1 = FALSE, t2 = FALSE;
+                int strokeWidth = static_cast<int>(GetDlgItemInt(hDlg, IDC_EDIT_STROKE_WIDTH, &t1, FALSE));
+                int ornStrokeWidth = static_cast<int>(GetDlgItemInt(hDlg, IDC_EDIT_ORN_STROKE_WIDTH, &t2, FALSE));
+                if (t1 && t2) {
+                    m_strokeWidth = strokeWidth;
+                    m_ornStrokeWidth = ornStrokeWidth;
+                    fSave = fReDisp = true;
+                }
             }
             break;
         case IDC_CHECK_REPLACE_FULL_ALNUM:

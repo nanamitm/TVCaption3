@@ -7,6 +7,7 @@ public:
     CPseudoOSD();
     ~CPseudoOSD();
     static bool Initialize(HINSTANCE hinst);
+    static void Uninitialize(HINSTANCE hinst);
     bool Create(HWND hwndParent, HINSTANCE hinst);
     void Show();
     void Hide();
