@@ -23,9 +23,13 @@ const UINT WM_APP_RESET_OSDS = WM_APP + 4;
 // SVGフォント)は残す
 const LPARAM RESET_CAPTION_KEEP_FONTS = 1;
 
+// B24のPESキューの上限(PCR未確定時に無制限に溜まらないようにする)
+const size_t CAPTION_MAX_PES_QUEUE = 64;
 // TTMLの字幕を表示している間に取っておくB24のPESの数(字幕管理データは0.5秒ごとに届く)
 const size_t TTML_MAX_HELD_PES = 32;
 const size_t TTML_MAX_PENDING_DOCUMENTS = 32;
+// TTMLの表示予約キューの上限
+const size_t TTML_MAX_QUEUE_ENTRIES = 128;
 // B24の字幕文が届いてからこれだけ経ってもTTMLが届かなければ、TTMLの無いストリーム(古い
 // dantto4kで変換した録画など)に変わったとみなしてB24の字幕に戻す。dantto4kは同じ字幕の
 // TTMLとB24を同時に送るので、普段は数ミリ秒しか離れない
@@ -977,11 +981,16 @@ LRESULT CALLBACK CTVCaption2::PaintingWndProc(HWND hwnd, UINT uMsg, WPARAM wPara
         // aribcaption::Decoder::Flush()では不十分
         pThis->ResetCaptionDecoder(STREAM_CAPTION);
         pThis->ResetCaptionDecoder(STREAM_SUPERIMPOSE);
-        pThis->m_captionRenderer[STREAM_CAPTION]->Flush();
-        pThis->m_captionRenderer[STREAM_SUPERIMPOSE]->Flush();
+        if (pThis->m_captionRenderer[STREAM_CAPTION]) {
+            pThis->m_captionRenderer[STREAM_CAPTION]->Flush();
+        }
+        if (pThis->m_captionRenderer[STREAM_SUPERIMPOSE]) {
+            pThis->m_captionRenderer[STREAM_SUPERIMPOSE]->Flush();
+        }
         pThis->ResetTtml(lParam == RESET_CAPTION_KEEP_FONTS);
         return 0;
     case WM_APP_PROCESS_CAPTION:
+        pThis->ExpireClearPts();
         pThis->ProcessTtmlCaption();
         pThis->ProcessCaption(pThis->m_caption1PesQueue);
         pThis->ProcessCaption(pThis->m_caption2PesQueue);
@@ -1034,12 +1043,15 @@ bool CTVCaption2::ResetCaptionContext(STREAM_INDEX index)
 {
     auto context = std::make_unique<aribcaption::Context>();
     context->SetLogcatCallback([this](aribcaption::LogLevel level, const char *message) {
-        TCHAR log[256];
-        size_t len = min(strlen(message), _countof(log) - 1);
-        std::copy(message, message + len, log);
-        log[len] = 0;
-        m_pApp->AddLog(log, level == aribcaption::LogLevel::kError ? TVTest::LOG_TYPE_ERROR :
-                            level == aribcaption::LogLevel::kWarning ? TVTest::LOG_TYPE_WARNING : TVTest::LOG_TYPE_INFORMATION);
+        if (!message) {
+            return;
+        }
+        std::wstring log = aribcaption::wchar::UTF8ToWideString(message);
+        if (log.size() > 255) {
+            log.resize(255);
+        }
+        m_pApp->AddLog(log.c_str(), level == aribcaption::LogLevel::kError ? TVTest::LOG_TYPE_ERROR :
+                                    level == aribcaption::LogLevel::kWarning ? TVTest::LOG_TYPE_WARNING : TVTest::LOG_TYPE_INFORMATION);
     });
 
     if (m_fFreeType) {
@@ -1099,7 +1111,7 @@ bool CTVCaption2::ResetCaptionContext(STREAM_INDEX index)
 }
 
 
-void CTVCaption2::ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue)
+void CTVCaption2::ExpireClearPts()
 {
     for (int index = 0; index < STREAM_MAX; ++index) {
         if (m_clearPts[index] >= 0) {
@@ -1117,7 +1129,11 @@ void CTVCaption2::ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue)
             }
         }
     }
+}
 
+
+void CTVCaption2::ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue)
+{
     for (;;) {
         std::vector<BYTE> pes;
         LONGLONG pts = 0;
@@ -1150,6 +1166,10 @@ void CTVCaption2::ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue)
                 }
                 else if (pesHeader.pts_dts_flags >= 2) {
                     // 字幕
+                    if (pcr < 0) {
+                        // PCRがまだ確定していないので待つ
+                        break;
+                    }
                     LONGLONG ptsPcrDiff = (0x200000000 + pesHeader.pts - shiftPcr) & 0x1ffffffff;
                     if (ptsPcrDiff < 10000 * PCR_PER_MSEC) {
                         // 表示タイミングまで待つ
@@ -1189,7 +1209,9 @@ void CTVCaption2::ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue)
         }
         catch (...) {
             m_pApp->AddLog(TEXT("aribcaption::Decode() raised exception"), TVTest::LOG_TYPE_ERROR);
-            ResetCaptionContext(index);
+            if (!ResetCaptionContext(index)) {
+                m_pApp->AddLog(TEXT("aribcaption::Contextの再初期化に失敗しました。"), TVTest::LOG_TYPE_ERROR);
+            }
         }
 
         if (status == aribcaption::DecodeStatus::kGotCaption) {
@@ -1308,6 +1330,7 @@ void CTVCaption2::ProcessTtmlCaption()
         LONGLONG shiftPcr = GetShiftPcr(index);
         auto &queue = m_ttmlQueue[index];
         size_t done = 0;
+        bool needRender = false;
         for (; done < queue.size(); ++done) {
             TtmlEntry &entry = queue[done];
             LONGLONG pts = entry.pts;
@@ -1324,14 +1347,17 @@ void CTVCaption2::ProcessTtmlCaption()
                     break;
                 }
             }
-            if (m_fNeedtoShow) {
+            if (m_fNeedtoShow && m_captionRenderer[index]) {
                 entry.caption.pts = pts;
                 m_captionRenderer[index]->AppendCaption(std::move(entry.caption));
                 m_renderedPts[index] = pts;
-                RenderCaption(index, false);
+                needRender = true;
             }
         }
         queue.erase(queue.begin(), queue.begin() + done);
+        if (needRender) {
+            RenderCaption(index, false);
+        }
     }
 }
 
@@ -1380,6 +1406,9 @@ void CTVCaption2::ScheduleTtmlDocument(const TtmlCaption::Document &document, DW
             // B24に変換された同じ字幕を止める。表示中のものはこのあとのTTMLで置き換わる
             m_clearPts[index] = -1;
             m_heldPes[index].clear();
+            if (m_captionRenderer[index]) {
+                m_captionRenderer[index]->Flush();
+            }
             m_pApp->AddLog(index == STREAM_CAPTION ? TEXT("4K/8K放送の字幕をTTMLから表示します。") :
                                                      TEXT("4K/8K放送の文字スーパーをTTMLから表示します。"));
         }
@@ -1409,6 +1438,9 @@ void CTVCaption2::ScheduleTtmlDocument(const TtmlCaption::Document &document, DW
         return entry.immediate || ((0x200000000 + entry.pts - start) & mask) < 0x100000000;
     }), queue.end());
     for (auto &segment : segments) {
+        if (queue.size() >= TTML_MAX_QUEUE_ENTRIES) {
+            break;
+        }
         queue.push_back({(base + segment.timeMsec * PCR_PER_MSEC) & mask, false, std::move(segment.caption)});
     }
 }
@@ -1427,6 +1459,9 @@ void CTVCaption2::DeactivateTtml(STREAM_INDEX index)
             return (entry.document.componentTag >= 0x38 ? STREAM_SUPERIMPOSE : STREAM_CAPTION) == index;
         }), m_pendingTtmlDocuments.end());
     // 表示中のTTMLの字幕を消す
+    if (m_captionRenderer[index]) {
+        m_captionRenderer[index]->Flush();
+    }
     m_renderedPts[index] = -1;
     RenderCaption(index, false);
     // 取っておいたB24の字幕から表示し直す
@@ -1517,7 +1552,9 @@ void CTVCaption2::RenderCaption(STREAM_INDEX index, bool fRedraw)
             }
             catch (...) {
                 m_pApp->AddLog(TEXT("aribcaption::Render() raised exception"), TVTest::LOG_TYPE_ERROR);
-                ResetCaptionContext(index);
+                if (!ResetCaptionContext(index)) {
+                    m_pApp->AddLog(TEXT("aribcaption::Contextの再初期化に失敗しました。"), TVTest::LOG_TYPE_ERROR);
+                }
             }
 
             if (renderStatus == aribcaption::RenderStatus::kNoImage ||
@@ -1833,7 +1870,11 @@ void CTVCaption2::ProcessPacket(BYTE *pPacket)
                 // PESが蓄積された
                 pes.resize(6 + pesPacketLength);
                 NoteB24Pes(pid == m_caption1Pid ? STREAM_CAPTION : STREAM_SUPERIMPOSE, pes);
-                (pid == m_caption1Pid ? m_caption1PesQueue : m_caption2PesQueue).push_back(pes);
+                auto &pesQueue = pid == m_caption1Pid ? m_caption1PesQueue : m_caption2PesQueue;
+                if (pesQueue.size() >= CAPTION_MAX_PES_QUEUE) {
+                    pesQueue.erase(pesQueue.begin());
+                }
+                pesQueue.push_back(pes);
                 SendNotifyMessage(m_hwndPainting, WM_APP_PROCESS_CAPTION, 0, 0);
                 pes.clear();
             }

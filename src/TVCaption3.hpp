@@ -62,6 +62,7 @@ private:
     static LRESULT CALLBACK PaintingWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
     bool ResetCaptionDecoder(STREAM_INDEX index, aribcaption::Context *context = nullptr);
     bool ResetCaptionContext(STREAM_INDEX index);
+    void ExpireClearPts();
     void ProcessCaption(std::vector<std::vector<BYTE>> &streamPesQueue);
     LONGLONG GetShiftPcr(STREAM_INDEX index);
     void ProcessTtmlCaption();
