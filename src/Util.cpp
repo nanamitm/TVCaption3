@@ -25,6 +25,9 @@ std::vector<TCHAR> GetPrivateProfileSectionBuffer(LPCTSTR lpAppName, LPCTSTR lpF
 // GetPrivateProfileSection()で取得したバッファから、キーに対応する文字列を取得する
 void GetBufferedProfileString(LPCTSTR lpBuff, LPCTSTR lpKeyName, LPCTSTR lpDefault, LPTSTR lpReturnedString, DWORD nSize)
 {
+    if (nSize == 0) {
+        return;
+    }
     size_t nKeyLen = _tcslen(lpKeyName);
     while (*lpBuff) {
         size_t nLen = _tcslen(lpBuff);
@@ -115,6 +118,18 @@ void AddFaceNameToComboBoxList(HWND hDlg, int id)
 
 namespace
 {
+unsigned int calc_crc32_mpeg2(const unsigned char *data, int size)
+{
+    unsigned int crc = 0xFFFFFFFFu;
+    for (int i = 0; i < size; ++i) {
+        crc ^= static_cast<unsigned int>(data[i]) << 24;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04C11DB7u) : (crc << 1);
+        }
+    }
+    return crc;
+}
+
 void extract_psi(PSI *psi, const unsigned char *payload, int payload_size, int unit_start, int counter)
 {
     int pointer;
@@ -136,7 +151,6 @@ void extract_psi(PSI *psi, const unsigned char *payload, int payload_size, int u
         memcpy(psi->data + psi->data_count, payload, payload_size);
         psi->data_count += payload_size;
     }
-    // TODO: CRC32
 
     // psi->version_number != 0 のとき各フィールドは有効
     if (psi->data_count >= 1) {
@@ -145,6 +159,9 @@ void extract_psi(PSI *psi, const unsigned char *payload, int payload_size, int u
             section_length = ((psi->data[pointer+2]&0x03)<<8) | psi->data[pointer+3];
             if (section_length >= 3 && psi->data_count >= pointer + 4 + section_length) {
                 table = psi->data + 1 + pointer;
+                if ((table[1] & 0x80) && (section_length < 5 || calc_crc32_mpeg2(table, 3 + section_length) != 0)) {
+                    return;
+                }
                 psi->pointer_field          = pointer;
                 psi->table_id               = table[0];
                 psi->section_length         = section_length;
@@ -255,6 +272,7 @@ void extract_pmt(PMT *pmt, const unsigned char *payload, int payload_size, int u
                  stream_type == PES_PRIVATE_DATA ||
                  stream_type == AVC_VIDEO ||
                  stream_type == H_265_VIDEO) &&
+                pmt->pid_count < static_cast<int>(_countof(pmt->pid)) &&
                 pos + 5 + es_info_length <= 3 + pmt->psi.section_length - 4/*CRC32*/)
             {
                 pmt->stream_type[pmt->pid_count] = (unsigned char)stream_type;
@@ -263,7 +281,7 @@ void extract_pmt(PMT *pmt, const unsigned char *payload, int payload_size, int u
                 // 映像系ストリームの情報は再生中の映像PIDとのマッチングに使うだけなので、component_tagの情報は必須でない
                 pmt->component_tag[pmt->pid_count] = 0xff;
                 for (info_pos = 0; info_pos + 2 < es_info_length; ) {
-                    if (table[pos+5+info_pos] == 0x52) {
+                    if (table[pos+5+info_pos] == 0x52 && table[pos+5+info_pos+1] >= 1) {
                         pmt->component_tag[pmt->pid_count] = table[pos+5+info_pos+2];
                         break;
                     }
@@ -379,19 +397,20 @@ bool BrowseFolderDialog(HWND hwndOwner, TCHAR (&szDirectory)[MAX_PATH], LPCTSTR 
 
 bool SaveImageAsBmp(LPCTSTR fileName, const BITMAPINFOHEADER &bih, const void *pBits)
 {
-    if (bih.biBitCount == 24) {
+    if (bih.biBitCount == 24 && bih.biWidth > 0 && bih.biHeight > 0) {
         HANDLE hFile = CreateFile(fileName, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile != INVALID_HANDLE_VALUE) {
             BITMAPFILEHEADER bmfHeader = {};
             bmfHeader.bfType = 0x4D42;
             bmfHeader.bfOffBits = sizeof(bmfHeader) + sizeof(bih);
-            bmfHeader.bfSize = bmfHeader.bfOffBits + (bih.biWidth * 3 + 3) / 4 * 4 * bih.biHeight;
-            DWORD dwWritten;
-            WriteFile(hFile, &bmfHeader, sizeof(bmfHeader), &dwWritten, nullptr);
-            WriteFile(hFile, &bih, sizeof(bih), &dwWritten, nullptr);
-            WriteFile(hFile, pBits, bmfHeader.bfSize - bmfHeader.bfOffBits, &dwWritten, nullptr);
+            DWORD imageSize = static_cast<DWORD>((bih.biWidth * 3 + 3) / 4 * 4 * bih.biHeight);
+            bmfHeader.bfSize = bmfHeader.bfOffBits + imageSize;
+            DWORD dwWritten = 0;
+            bool ok = WriteFile(hFile, &bmfHeader, sizeof(bmfHeader), &dwWritten, nullptr) && dwWritten == sizeof(bmfHeader) &&
+                      WriteFile(hFile, &bih, sizeof(bih), &dwWritten, nullptr) && dwWritten == sizeof(bih) &&
+                      WriteFile(hFile, pBits, imageSize, &dwWritten, nullptr) && dwWritten == imageSize;
             CloseHandle(hFile);
-            return true;
+            return ok;
         }
     }
     return false;

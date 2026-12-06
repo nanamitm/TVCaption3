@@ -136,8 +136,8 @@ void CViewerClockEstimator::SetVideoPes(bool fViewer, bool fUnitStart, const BYT
     }
     if (m_pesHeaderRemain[fViewer] > 0) {
         // PESヘッダを無視する
-        int n = std::min(m_pesHeaderRemain[fViewer], static_cast<int>(len));
-        m_pesHeaderRemain[fViewer] -= n;
+        size_t n = std::min<size_t>(static_cast<size_t>(m_pesHeaderRemain[fViewer]), len);
+        m_pesHeaderRemain[fViewer] -= static_cast<int>(n);
         data += n;
         len -= n;
     }
@@ -170,23 +170,33 @@ void CViewerClockEstimator::SetVideoStream(bool fViewer, const BYTE *data, size_
 
             if (!m_fEnabled) return;
             state = 0;
-            if (!m_crcPcrDeq[fViewer].empty()) {
-                m_crcPcrDeq[fViewer].back().first = crc;
-                if (unitSize < 40) {
-                    // 小さすぎるものは除外
-                    m_crcPcrDeq[fViewer].pop_back();
+            if (m_streamPcr >= 0) {
+                if (!m_crcPcrDeq[fViewer].empty()) {
+                    m_crcPcrDeq[fViewer].back().first = crc;
+                    if (unitSize < 40) {
+                        // 小さすぎるものは除外
+                        m_crcPcrDeq[fViewer].pop_back();
+                    }
                 }
-            }
-            unitSize = 1;
-            crc = CalcCrc32(1);
-            while (!m_crcPcrDeq[fViewer].empty()) {
-                DWORD pcrDiff = static_cast<DWORD>(m_streamPcr) - m_crcPcrDeq[fViewer].front().second;
-                if (pcrDiff < (fViewer ? VIEWER_PCR_QUEUE_DIFF : STREAM_PCR_QUEUE_DIFF)) {
-                    break;
+                while (!m_crcPcrDeq[fViewer].empty()) {
+                    DWORD pcrDiff = static_cast<DWORD>(m_streamPcr) - m_crcPcrDeq[fViewer].front().second;
+                    if (pcrDiff < (fViewer ? VIEWER_PCR_QUEUE_DIFF : STREAM_PCR_QUEUE_DIFF)) {
+                        break;
+                    }
+                    m_crcPcrDeq[fViewer].pop_front();
                 }
-                m_crcPcrDeq[fViewer].pop_front();
+                const size_t MAX_CRC_PCR_DEQ = 4096;
+                if (m_crcPcrDeq[fViewer].size() >= MAX_CRC_PCR_DEQ) {
+                    m_crcPcrDeq[fViewer].pop_front();
+                }
+                unitSize = 1;
+                crc = CalcCrc32(1);
+                m_crcPcrDeq[fViewer].push_back(std::make_pair(crc, static_cast<DWORD>(m_streamPcr)));
             }
-            m_crcPcrDeq[fViewer].push_back(std::make_pair(crc, static_cast<DWORD>(m_streamPcr)));
+            else {
+                unitSize = 1;
+                crc = CalcCrc32(1);
+            }
         }
         else if (state != 2 || data[i] != 0) {
             state = 0;

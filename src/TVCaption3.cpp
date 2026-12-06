@@ -1742,7 +1742,7 @@ void CTVCaption2::ProcessPacket(BYTE *pPacket)
     if (adaptation & 2) {
         // アダプテーションフィールドがある
         int adaptationLength = pPacket[4];
-        if (adaptationLength >= 6 && !!(pPacket[5] & 0x10)) {
+        if (adaptationLength >= 7 && adaptationLength <= 183 && !!(pPacket[5] & 0x10)) {
             // 参照PIDのときはPCRを取得する
             if (pid == m_pcrPid) {
                 lock_recursive_mutex lock(m_streamLock);
@@ -1752,8 +1752,9 @@ void CTVCaption2::ProcessPacket(BYTE *pPacket)
                                (pPacket[7] << 17) |
                                (static_cast<LONGLONG>(pPacket[6]) << 25);
 
-                // PCRの連続性チェック
-                if (((0x200000000 + pcr - m_viewerClockEstimator.GetStreamPcr()) & 0x1ffffffff) >= 1000 * PCR_PER_MSEC) {
+                // PCRの連続性チェック(初回PCR受信時はリセットしない)
+                LONGLONG prevPcr = m_viewerClockEstimator.GetStreamPcr();
+                if (prevPcr >= 0 && ((0x200000000 + pcr - prevPcr) & 0x1ffffffff) >= 1000 * PCR_PER_MSEC) {
                     SendNotifyMessage(m_hwndPainting, WM_APP_RESET_CAPTION, 0, RESET_CAPTION_KEEP_FONTS);
                     m_viewerClockEstimator.Reset();
                 }
@@ -1774,8 +1775,13 @@ void CTVCaption2::ProcessPacket(BYTE *pPacket)
         // PAT監視
         int pmtPid;
         if (pid == 0) {
+            int prevAppDataPid = m_appDataPid;
             extract_pat(&m_pat, pPayload, payloadSize, unitStart, counter);
             GetPidsFromVideoPmt(&pmtPid, &m_pcrPid, &m_caption1Pid, &m_caption2Pid, &m_appDataPid, m_videoPid, &m_pat);
+            if (m_appDataPid != prevAppDataPid) {
+                lock_recursive_mutex lock(m_streamLock);
+                m_ttmlReceiver.Reset();
+            }
             if (pmtPid >= 0 && Is1SegPmtPid(pmtPid) != m_fProfileC) {
                 SendNotifyMessage(m_hwndPainting, WM_APP_RESET_CAPTION, Is1SegPmtPid(pmtPid) ? 2 : 1, 0);
             }
@@ -1784,8 +1790,13 @@ void CTVCaption2::ProcessPacket(BYTE *pPacket)
         // PATリストにあるPMT監視
         for (size_t i = 0; i < m_pat.pmt.size(); ++i) {
             if (pid == m_pat.pmt[i].pmt_pid/* && pid != 0*/) {
+                int prevAppDataPid = m_appDataPid;
                 extract_pmt(&m_pat.pmt[i], pPayload, payloadSize, unitStart, counter);
                 GetPidsFromVideoPmt(&pmtPid, &m_pcrPid, &m_caption1Pid, &m_caption2Pid, &m_appDataPid, m_videoPid, &m_pat);
+                if (m_appDataPid != prevAppDataPid) {
+                    lock_recursive_mutex lock(m_streamLock);
+                    m_ttmlReceiver.Reset();
+                }
                 if (pmtPid >= 0 && Is1SegPmtPid(pmtPid) != m_fProfileC) {
                     SendNotifyMessage(m_hwndPainting, WM_APP_RESET_CAPTION, Is1SegPmtPid(pmtPid) ? 2 : 1, 0);
                 }
