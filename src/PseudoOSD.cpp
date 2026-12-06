@@ -32,6 +32,11 @@ bool CPseudoOSD::Initialize(HINSTANCE hinst)
     return RegisterClass(&wc) != 0;
 }
 
+void CPseudoOSD::Uninitialize(HINSTANCE hinst)
+{
+    UnregisterClass(TEXT("TVCaption3 Pseudo OSD"), hinst);
+}
+
 bool CPseudoOSD::Create(HWND hwndParent, HINSTANCE hinst)
 {
     if (m_hwnd) {
