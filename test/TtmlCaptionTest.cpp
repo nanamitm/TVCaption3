@@ -1,6 +1,7 @@
 ﻿// TtmlCaption.cpp (4K/8K放送の字幕をTTMLのまま表示するための受信と変換) のテスト
 #include "TtmlCaption.hpp"
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -328,10 +329,14 @@ void TestStatement()
     const uint8_t management[] = {0x80, 0xFF, 0xF0, 0x00 << 2, 0, 0};
     const uint8_t managementB[] = {0x80, 0xFF, 0xF0, 0x20 << 2, 0, 0};
     const uint8_t statement[] = {0x80, 0xFF, 0xF0, 0x01 << 2, 0, 0};
+    const uint8_t superimposeStatement[] = {0x81, 0xFF, 0xF0, 0x01 << 2, 0, 0};
+    const uint8_t invalidHeader[] = {0x00, 0x00, 0xF0, 0x01 << 2, 0, 0};
     const uint8_t statementAfterHeader[] = {0x80, 0xFF, 0xF2, 0, 0, 0x21 << 2, 0};
     Check(!TtmlCaption::IsB24CaptionStatement(management, sizeof(management)), "caption management A");
     Check(!TtmlCaption::IsB24CaptionStatement(managementB, sizeof(managementB)), "caption management B");
     Check(TtmlCaption::IsB24CaptionStatement(statement, sizeof(statement)), "statement");
+    Check(TtmlCaption::IsB24CaptionStatement(superimposeStatement, sizeof(superimposeStatement)), "superimpose statement");
+    Check(!TtmlCaption::IsB24CaptionStatement(invalidHeader, sizeof(invalidHeader)), "non-B24 data_identifier is rejected");
     Check(TtmlCaption::IsB24CaptionStatement(statementAfterHeader, sizeof(statementAfterHeader)), "statement after the PES data header");
     Check(!TtmlCaption::IsB24CaptionStatement(statement, 2), "too short");
 }
@@ -344,6 +349,44 @@ void TestErrors()
     std::vector<TtmlCaption::Segment> segments;
     Check(!converter.Convert(document, false, segments), "broken XML is rejected");
     Check(!converter.AddFont(0x30, "not xml"), "a broken font adds nothing");
+
+    // NaN / Inf の座標やメトリクス、過大なパスを安全に拒否する
+    aribcaption::DRCS drcs;
+    double nan = std::numeric_limits<double>::quiet_NaN();
+    double inf = std::numeric_limits<double>::infinity();
+    Check(!TtmlCaption::RasterizeGlyph("M 0 0 L NaN 100 L 100 100 Z", 1024, 974, 16, drcs), "NaN coordinate is rejected");
+    Check(!TtmlCaption::RasterizeGlyph("M 0 0 L inf 100 L 100 100 Z", 1024, 974, 16, drcs), "Inf coordinate is rejected");
+    Check(!TtmlCaption::RasterizeGlyph("M0 -50h1024v1024H0z", nan, 974, 16, drcs), "NaN unitsPerEm is rejected");
+    Check(!TtmlCaption::RasterizeGlyph("M0 -50h1024v1024H0z", 1024, inf, 16, drcs), "Inf ascent is rejected");
+    std::string hugePath = "M0 0";
+    for (int i = 0; i < 20000; ++i) {
+        hugePath += " l1 0";
+    }
+    Check(!TtmlCaption::RasterizeGlyph(hugePath, 1024, 974, 16, drcs), "excessively large path is rejected");
+
+    // AddFont は使い回した FontStats を先頭で初期化する
+    TtmlCaption::Converter::FontStats reused;
+    reused.skipped = 99;
+    reused.firstSkipped = 0xE999;
+    const char validFont[] = R"(<svg><font><font-face units-per-em="NaN" ascent="NaN"/><glyph unicode="&#xe400;" d="M0 -50h1000v1000H0z"/></font></svg>)";
+    Check(converter.AddFont(0x30, validFont, &reused), "NaN font-face attributes fall back safely");
+    Check(reused.skipped == 0 && reused.firstSkipped == 0, "AddFont resets reused FontStats");
+
+    // 過長UTF-8・サロゲート・U+10FFFF超は U+FFFD に置換される
+    document.tmd = 0x0F;
+    document.data = std::string(R"(<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"><head><layout><region xml:id="r" tts:origin="0px 0px" tts:extent="1000px 200px"/></layout></head><body><div><p region="r"><span>)") +
+                    "\xC0\xAF" "\xED\xA0\x80" "\xF4\x90\x80\x80" "</span></p></div></body></tt>";
+    Check(converter.Convert(document, false, segments) && segments.size() == 1 && !segments[0].caption.regions.empty(),
+          "invalid UTF-8 sequences are sanitized instead of emitting invalid codepoints");
+    if (!segments.empty() && !segments[0].caption.regions.empty()) {
+        bool allReplacement = true;
+        for (const auto &c : segments[0].caption.regions[0].chars) {
+            if (c.codepoint != 0xFFFD) {
+                allReplacement = false;
+            }
+        }
+        Check(allReplacement, "overlong, surrogate, and out-of-range UTF-8 become U+FFFD");
+    }
 }
 
 } // namespace
