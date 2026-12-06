@@ -44,7 +44,7 @@ bool CPseudoOSD::Create(HWND hwndParent, HINSTANCE hinst)
     ClearImage();
     m_fHide = true;
 
-    POINT pt;
+    POINT pt = {};
     if (hwndParent && ClientToScreen(hwndParent, &pt)) {
         m_hwnd = CreateWindowEx(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, TEXT("TVCaption3 Pseudo OSD"),
                                 nullptr, WS_POPUP, pt.x, pt.y, 0, 0, hwndParent, nullptr, hinst, this);
@@ -151,7 +151,7 @@ void ComposeAlpha(BYTE *__restrict pBitsDest, const BYTE *__restrict pBits, int 
 
 void CPseudoOSD::Compose(HDC hdc, int left, int top) const
 {
-    if (!hdc || !m_hwnd || !IsWindowVisible(m_hwnd) || !m_hbm || m_width < 1 || m_height < 1) return;
+    if (!hdc || !m_hwnd || !IsWindowVisible(m_hwnd) || !m_hbm || !m_pBits || m_width < 1 || m_height < 1) return;
     RECT rc;
     GetClientRect(m_hwnd, &rc);
     if (rc.right != m_width || rc.bottom != m_height) return;
